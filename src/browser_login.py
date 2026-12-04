@@ -86,6 +86,14 @@ _SETTLE_TIMEOUT = 20.0
 # 所以放宽只会让"本来就慢的门户"有机会加载出来，不会多提交任何东西。
 _PAGE_LOAD_TIMEOUT = 20.0
 
+# 登录表单迟迟没渲染出来时，重新加载几次再判"这不是登录页"。
+#
+# 2026-12-04 17:19 实测：唤醒后门户 SPA 只画出首页横幅（0 个输入框、4 张图），
+# 20 秒里表单始终没出现，脚本判 not_login_page 放弃；而用户自己连开三次也卡在
+# 同一页，第四次（约一分半之后）才进去 —— 也就是那段时间门户本身就是不可用的。
+# 每轮最多等 _SETTLE_TIMEOUT × 2（稳定 + 表单），两轮约 80 秒，够覆盖那个窗口。
+_LOGIN_PAGE_RELOADS = 2
+
 # 一轮尝试里，因为页面重渲染而重来的次数上限。这类失败**没有提交任何东西**，
 # 所以既不计入 captcha_max_retry，也不消耗锁号预算。
 _STALE_RETRIES = 3
@@ -1969,6 +1977,28 @@ def _wait_for_login_form(driver, cfg: Config, deadline: float) -> None:
         time.sleep(_SETTLE_STEP)
 
 
+def _reload_and_settle(driver, cfg: Config) -> bool:
+    """重新加载当前页并等它稳定下来。返回是否成功发起重新加载。
+
+    刷新前先切回顶层：上一轮可能为了找表单切进了 iframe，那时 refresh() 刷新的
+    是那个子框架，等于什么都没做。
+    """
+    try:
+        driver.switch_to.default_content()
+    except WebDriverException as e:
+        log.debug("切回顶层失败（忽略）: %s", e)
+
+    try:
+        driver.refresh()
+    except WebDriverException as e:
+        log.debug("重新加载失败: %s", e)
+        return False
+
+    _wait_until_ready(driver, cfg, time.monotonic() + _SETTLE_TIMEOUT, _SETTLE_TIMEOUT)
+    _wait_for_login_form(driver, cfg, time.monotonic() + _SETTLE_TIMEOUT)
+    return True
+
+
 def _prepare(driver, cfg: Config, password: str, nav_timed_out: bool,
              attempt: int) -> _Outcome:
     """可重来段：等页面就绪 → 等表单渲染 → 采集 → 定位 → 填表 → 勾选 → 提交。
@@ -2006,11 +2036,29 @@ def _prepare(driver, cfg: Config, password: str, nav_timed_out: bool,
                 False, "network_unstable",
                 f"页面是 Chrome 的网络错误页（{net_error}），不是登录页：{detail}",
             ))
-        # 表单没找到：如果这次导航本来就超时了，那更该按超时报告——
-        # 否则用户会去查"是不是登录页变了"，而真正的原因只是页面没加载完。
-        reason = "timeout" if nav_timed_out else "not_login_page"
-        log.error("第 %d 次尝试放弃: %s", attempt, detail)
-        return _Outcome(give_up=Result(False, reason, detail))
+
+        # 再排除"只是还没渲染完"。唤醒后门户 SPA 经常先画出首页横幅、表单晚半分钟
+        # 才出来（2026-12-04 实测：门户自己有约一分半不能用）。这时候判 not_login_page
+        # 是误判，重新加载再等两轮往往就好了。
+        for round_no in range(1, _LOGIN_PAGE_RELOADS + 1):
+            log.warning(
+                "登录页还没渲染出来，重新加载（%d/%d）", round_no, _LOGIN_PAGE_RELOADS,
+            )
+            if not _reload_and_settle(driver, cfg):
+                break
+            f = _gather(driver, cfg)
+            if f.username is not None and f.password is not None:
+                log.info("重新加载后登录表单出现了（第 %d 次重新加载）", round_no)
+                break
+
+        if f.username is None or f.password is None:
+            detail = _missing_detail(f.controls, f.images,
+                                     f.username is not None, f.password is not None)
+            # 表单没找到：如果这次导航本来就超时了，那更该按超时报告——
+            # 否则用户会去查"是不是登录页变了"，而真正的原因只是页面没加载完。
+            reason = "timeout" if nav_timed_out else "not_login_page"
+            log.error("第 %d 次尝试放弃: %s", attempt, detail)
+            return _Outcome(give_up=Result(False, reason, detail))
 
     # 剩下唯一一种 page.reason 是"验证码只找到一半"。用户把验证码的两个选择器都
     # 配好了就不适用这条——他的选择器会覆盖启发式，这时按配置继续。

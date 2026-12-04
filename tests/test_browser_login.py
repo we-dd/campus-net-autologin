@@ -1816,6 +1816,88 @@ def test_nav_timeout_flag_is_only_passed_to_the_first_attempt(monkeypatch):
     assert seen == [True, False, False]
 
 
+# --- 登录页没渲染出来：重新加载几轮再判 ---------------------------------------
+
+
+def test_prepare_reloads_when_the_login_form_has_not_rendered(monkeypatch):
+    """唤醒后门户 SPA 常常先只画出首页横幅，登录表单晚半分钟才出来。
+
+    2026-12-04 17:19 实测：脚本等 20 秒没等到表单就判 not_login_page 放弃，而用户
+    自己连开三次也卡在同一页，第四次（约一分半）才进去。这里确认脚本会自己重新
+    加载几轮再放弃。
+    """
+    monkeypatch.setattr(browser_login, "_wait_for_login_form", lambda *a, **k: None)
+    monkeypatch.setattr(browser_login, "_wait_until_ready", lambda *a, **k: None)
+    monkeypatch.setattr(browser_login, "_gather", lambda *a, **k: browser_login._Fields())
+    monkeypatch.setattr(browser_login, "_detect_network_error", lambda *a: None)
+
+    class _Driver:
+        def __init__(self):
+            self.refreshes = 0
+            self.switch_to = SimpleNamespace(default_content=self._to_top)
+
+        def _to_top(self):
+            pass
+
+        def refresh(self):
+            self.refreshes += 1
+
+    driver = _Driver()
+
+    outcome = browser_login._prepare(
+        driver, SimpleNamespace(selectors={}), "pw", False, 1,
+    )
+
+    assert outcome.give_up is not None
+    assert outcome.give_up.reason == "not_login_page"
+    assert driver.refreshes == browser_login._LOGIN_PAGE_RELOADS
+
+
+def test_prepare_stops_reloading_once_the_form_shows_up(monkeypatch):
+    """第二轮回合表单出来了就该停，别把剩下的重载也做完。"""
+    monkeypatch.setattr(browser_login, "_wait_for_login_form", lambda *a, **k: None)
+    monkeypatch.setattr(browser_login, "_wait_until_ready", lambda *a, **k: None)
+    monkeypatch.setattr(browser_login, "_detect_network_error", lambda *a: None)
+
+    page = SimpleNamespace(reason="", detail="")
+    fields = browser_login._Fields(
+        page=page,
+        username=object(), password=object(),
+        agree=None, submit=None, captcha_image=None, captcha_input=None,
+    )
+    calls = {"gather": 0}
+
+    def fake_gather(driver, cfg):
+        calls["gather"] += 1
+        return browser_login._Fields() if calls["gather"] == 1 else fields
+
+    monkeypatch.setattr(browser_login, "_gather", fake_gather)
+
+    # 找到表单之后的填表/提交不是这条用例要测的：直接短路掉。
+    for name in ("_require_alive", "_fill", "_type_password", "_tick_agree", "_submit"):
+        monkeypatch.setattr(browser_login, name, lambda *a, **k: None)
+
+    class _Driver:
+        def __init__(self):
+            self.refreshes = 0
+            self.switch_to = SimpleNamespace(default_content=self._noop)
+
+        def _noop(self):
+            pass
+
+        def refresh(self):
+            self.refreshes += 1
+
+    driver = _Driver()
+
+    browser_login._prepare(
+        driver, SimpleNamespace(selectors={}, username="2021001"), "pw", False, 1,
+    )
+
+    assert driver.refreshes == 1
+    assert calls["gather"] == 2
+
+
 # --- 失败现场转储（密码绝不落盘）--------------------------------------------
 
 

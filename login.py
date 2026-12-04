@@ -152,6 +152,17 @@ def do_login(cfg, st, now: float) -> int:
         _notify("校园网认证", f"页面停在浏览器的网络错误页，没有提交任何凭据。\n{res.detail}")
         return 1
 
+    if res.reason == "not_login_page":
+        # 登录表单没找到：这一轮**一个凭据都没提交**，和 timeout 同类，不该占用
+        # 锁号预算、也不该触发退避。
+        #
+        # 2026-12-04 17:19 实测：唤醒后门户自己有一分半不可用（用户手动也连开三次
+        # 才进去），脚本判 not_login_page 并记了一次失败 —— 于是接下来 15 分钟全被
+        # 退避挡掉，而那时门户早就恢复了。真正需要人工处理的是"门户改版导致
+        # selectors 失效"，那种情况每一轮都会写 ERROR 日志，不会因为不记失败就消失。
+        _notify("校园网认证", f"登录页没渲染出来，没有提交任何凭据。\n{res.detail}")
+        return 1
+
     if res.reason == "bad_credentials":
         # 确定性失败：再试没有意义，只会加速锁号。但它确实消耗了锁号预算，要计入。
         _notify("校园网认证", f"账号或密码错误，已停止重试。\n{res.detail}")

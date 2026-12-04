@@ -347,6 +347,20 @@ def test_network_unstable_is_not_counted_as_a_login_failure(tmp_path, monkeypatc
     assert state.load(cfg.state_path).failures == []
 
 
+def test_not_login_page_is_not_counted_as_a_login_failure(tmp_path, monkeypatch):
+    """登录页没渲染出来时一个凭据都没提交，不该触发 15 分钟退避。
+
+    2026-12-04 17:19 实测：唤醒后门户有一分半不可用（用户手动也连开三次才进去），
+    脚本判 not_login_page 并记了一次失败，接下来 15 分钟全被退避挡掉。
+    """
+    cfg, path = make_cfg(tmp_path)
+    patch_net(monkeypatch, probe.State.UNAUTHED)
+    patch_login(monkeypatch, Result(False, "not_login_page", "页面上共 5 个表单元素"))
+
+    assert cli.main(["--check", "--config", path]) == 1
+    assert state.load(cfg.state_path).failures == []
+
+
 def test_login_ignores_the_stop_guard_because_it_is_manual(tmp_path, monkeypatch):
     """--login 是用户手动敲的，目的就是强制试一次；护栏留给无人值守的 --check。"""
     cfg, path = make_cfg(tmp_path)
