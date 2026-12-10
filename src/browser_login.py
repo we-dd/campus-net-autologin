@@ -72,6 +72,10 @@ _FORM_WAIT_STEP = 0.5
 # 所以采集之前必须确认文档连续几次采样都没变化。
 _SETTLE_STEP = 0.5
 _SETTLE_SAMPLES = 3
+
+# 连续这么多次采样都读不到页面（current_url 和 readyState 同时为空）就认输。
+# 4 次 × 0.5 秒约 2 秒；给一点余量是因为导航切换的瞬间这两样本来就可能短暂读不到。
+_UNREADABLE_LIMIT = 6
 # 等页面稳定的总预算。刻意**不**复用 cfg.probe_timeout：那个是给 HTTP 探测用的
 # （默认 5 秒），而"门户劫持 + flowSessionId 跳转链 + Angular 启动"实测比它慢得多。
 # 只在"确实要登录"这条路上花这个时间，等到了就立刻继续。
@@ -151,6 +155,19 @@ class _PageChanged(Exception):
     单独一个异常类型，是为了让上层区分"重来一轮就好"和"这次真的失败了"：
     这类失败**什么都没提交**，所以既不该计入 captcha_max_retry，也不该消耗
     锁号预算。它只在"提交之前"那一段里出现——提交之后一律不许重来。
+    """
+
+
+class _PageUnreadable(WebDriverException):
+    """标签页失联：连 current_url 和 readyState 都读不到。
+
+    2026-12-10 14:09 实测：Chrome 把门户开在新标签页之后，driver 能切过去、却读不到
+    任何东西（地址、readyState、元素全为空/超时）。这时候按正常预算硬等毫无意义 ——
+    那一轮为此白耗了 2 分半（20 秒稳定 + 若干次 WebDriver 调用 + 20 秒表单 + 20 秒
+    命令超时），最后才抛 renderer 超时。
+
+    继承 WebDriverException，所以现有的兜底（login 的 except）照样接得住；
+    单独一个类型只是为了让日志和 Result.detail 里能一眼看出是"标签页没了"。
     """
 
 
@@ -1574,13 +1591,28 @@ def _wait_for_settle(driver, deadline: float, budget: float) -> bool:
     次采样都没变。等不到就打一条明确的日志往下走——不抛异常，让调用方按当前
     状态判定，并且日志里要能看出"是没等到稳定"而不是别的。
 
+    唯一的例外是"页面彻底读不到"：连续 _UNREADABLE_LIMIT 次地址和 readyState
+    都是空的，说明标签页已经失联，这时抛 _PageUnreadable 立刻收场，不把预算耗光。
+
     返回是否等到了稳定。
     """
     stable = 0
     last_url = None
+    unreadable = 0
     while True:
         state = _ready_state(driver)
         url = _current_url(driver)
+
+        # 两样都读不到 = 这个标签页已经不响应了。再等只是把预算白耗掉。
+        if not state and not url:
+            unreadable += 1
+            if unreadable >= _UNREADABLE_LIMIT:
+                raise _PageUnreadable(
+                    f"连续 {unreadable} 次读不到页面（地址和 readyState 都为空），"
+                    "标签页已失联"
+                )
+        else:
+            unreadable = 0
 
         if state == "complete" and url and url == last_url:
             stable += 1
@@ -1947,9 +1979,21 @@ def _wait_for_login_form(driver, cfg: Config, deadline: float) -> None:
     切进去之后保持在该上下文：后续所有操作都在这个 frame 里做，
     W3C 协议下元素引用和浏览上下文绑定，切来切去反而容易失效。
     """
+    unreadable = 0
     while True:
         if _context_has_login_form(driver, cfg):
             return
+
+        # 和 _wait_for_settle 同样的判据：连页面都读不到就别再等表单了。
+        if not _ready_state(driver) and not _current_url(driver):
+            unreadable += 1
+            if unreadable >= _UNREADABLE_LIMIT:
+                raise _PageUnreadable(
+                    f"连续 {unreadable} 次读不到页面（地址和 readyState 都为空），"
+                    "标签页已失联"
+                )
+        else:
+            unreadable = 0
 
         if time.monotonic() >= deadline:
             log.warning("等登录表单超时（当前上下文里认不出账号框和密码框），按现状继续")

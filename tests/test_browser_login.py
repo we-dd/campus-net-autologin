@@ -1898,6 +1898,48 @@ def test_prepare_stops_reloading_once_the_form_shows_up(monkeypatch):
     assert calls["gather"] == 2
 
 
+# --- 标签页失联：别再硬等预算 ------------------------------------------------
+
+
+def test_settle_gives_up_as_soon_as_the_page_is_unreadable(monkeypatch):
+    """Chrome 把门户开在新标签页后，driver 可能读不到任何东西。
+
+    2026-12-10 14:09 实测：脚本按正常预算硬等了 2 分半才抛 renderer 超时。
+    现在连续几次读不到就直接收场。
+    """
+    monkeypatch.setattr(browser_login, "_SETTLE_STEP", 0)
+
+    class _Dead:
+        @property
+        def current_url(self):
+            raise WebDriverException("renderer gone")
+
+        def execute_script(self, script, *a):
+            raise WebDriverException("renderer gone")
+
+    with pytest.raises(browser_login._PageUnreadable):
+        browser_login._wait_for_settle(_Dead(), time.monotonic() + 20, 20)
+
+
+def test_settle_tolerates_a_briefly_unreadable_page(monkeypatch):
+    """导航切换的瞬间读不到页面是正常的，别一次就判死。"""
+    monkeypatch.setattr(browser_login, "_SETTLE_STEP", 0)
+    seen = {"n": 0}
+
+    class _Flaky:
+        @property
+        def current_url(self):
+            seen["n"] += 1
+            if seen["n"] <= 3:
+                raise WebDriverException("not yet")
+            return "http://portal/login"
+
+        def execute_script(self, script, *a):
+            return "" if seen["n"] <= 3 else "complete"
+
+    assert browser_login._wait_for_settle(_Flaky(), time.monotonic() + 20, 20) is True
+
+
 # --- 失败现场转储（密码绝不落盘）--------------------------------------------
 
 

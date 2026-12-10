@@ -75,16 +75,21 @@ $T2 = New-ScheduledTaskTrigger `
 
 # 触发器 3：网络状态一变就立刻跑一次。
 # PowerShell 5.1 没有对应的事件触发器 cmdlet，得用 CIM 手工构造。
-# 监听 NetworkProfile 的 10000（网络已连接），这样开机后网卡一就绪就马上检查，
-# 不用干等下一个轮询节点。
 #
-# 注意：它**不能**覆盖"被校园网踢下线"——那种情况发生在 AC 那边，网卡本身没变化，
-# Windows 不会发事件。被踢下线只能靠定时轮询兜住。
+# 订阅两个事件：
+#   10000「网络已连接」   —— 开机 / 插网线后网卡一就绪就检查
+#   4004 「网络状态变化」 —— **被校园网踢下线也走这条**
+#
+# 4004 是 2026-12-10 补上的。原来只订阅 10000，并在注释里断言"AC 踢人不发事件、
+# 只能靠轮询兜住"——实测这句话是错的：那天 14:07:37 掉线时 Windows 明明打了
+# 一条 4004（New Internet Connection Profile: false），只是没人订阅，于是脚本
+# 只能等 5 分钟的定时器，而用户 2 分钟后自己手动登上去了。
+# 代价很小：最近 7 天 4004 平均每天 18 次，在线时每次检查只要 0.6 秒。
 $evtClass = Get-CimClass -Namespace root/Microsoft/Windows/TaskScheduler `
     -ClassName MSFT_TaskEventTrigger
 $T3 = New-CimInstance -CimClass $evtClass -ClientOnly
 $T3.Enabled = $true
-$T3.Subscription = '<QueryList><Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"><Select Path="Microsoft-Windows-NetworkProfile/Operational">*[System[EventID=10000]]</Select></Query></QueryList>'
+$T3.Subscription = '<QueryList><Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"><Select Path="Microsoft-Windows-NetworkProfile/Operational">*[System[(EventID=10000 or EventID=4004)]]</Select></Query></QueryList>'
 $T3.Delay = 'PT10S'
 
 # 触发器 4：从睡眠唤醒时立刻跑一次。
